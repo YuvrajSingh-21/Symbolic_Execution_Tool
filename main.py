@@ -1,7 +1,4 @@
 import sys
-import json
-import os
-from concurrent.futures import ThreadPoolExecutor
 
 from apk_analyzer import APKAnalyzer
 from instruction_parser import InstructionParser
@@ -20,21 +17,6 @@ from jni_detector import JNIDetector
 from dalvik_interpreter import DalvikInterpreter
 
 
-def analyze_method_parallel(method_data):
-    """Helper function to execute symbolic execution in parallel"""
-    name, method_obj = method_data
-    interpreter = DalvikInterpreter()
-    explorer = PathExplorer(interpreter)
-    cfg_builder = CFGAnalyzer()
-    
-    cfg, instructions = cfg_builder.build_cfg(method_obj)
-    if not instructions:
-        return []
-    
-    print(f"[+] Analyzing Method: {name}")
-    return explorer.explore_cfg(cfg, instructions, name)
-
-
 def main():
 
     if len(sys.argv) < 2:
@@ -42,7 +24,6 @@ def main():
         return
 
     apk_path = sys.argv[1]
-    cache_file = f"{apk_path}.cache.json"
 
     # ---------------- APK Analysis ----------------
 
@@ -50,59 +31,64 @@ def main():
     a, d, dx = analyzer.analyze()
     summary.package = a.get_package()
 
-    # ---------------- Entry Points & Call Graph (Cached) ----------------
-    
-    if os.path.exists(cache_file):
-        print("\n[*] Loading reachability map from cache...")
-        with open(cache_file, 'r') as f:
-            reachable_methods = set(json.load(f))
-    else:
-        entry = EntryPointDetector(apk_path)
-        entry_points = entry.get_entry_points()
+    # ---------------- Entry Points ----------------
 
-        print("\n[+] Entry Points:")
-        for e in entry_points:
-            print("   ", e)
-            summary.add_entry(e)
+    entry = EntryPointDetector(apk_path)
+    entry_points = entry.get_entry_points()
 
-        print("\n[*] Building call graph... (This may take a while, but will be cached for next time)")
-        callgraph = CallGraphAnalyzer(dx)
-        reachable_list = list(callgraph.get_reachable_methods(entry_points))
-        
-        # Save to cache so future runs are instant
-        with open(cache_file, 'w') as f:
-            json.dump(reachable_list, f)
-        
-        reachable_methods = set(reachable_list)
+    print("\n[+] Entry Points:")
 
-    # ---------------- Symbolic Engine (Parallel Execution) ----------------
+    for e in entry_points:
+        print("   ", e)
+        summary.add_entry(e)
+
+    # ---------------- Call Graph ----------------
+
+    callgraph = CallGraphAnalyzer(dx)
+    reachable_methods = callgraph.get_reachable_methods(entry_points)
+
+    # ---------------- Symbolic Engine ----------------
+
+    interpreter = DalvikInterpreter()
+    explorer = PathExplorer(interpreter)
 
     selector = MethodSelector()
     vuln = VulnerabilityDetector()
-    
+    cfg_builder = CFGAnalyzer()
+
     print("\n--- Dalvik Symbolic Execution ---")
-    
-    # Gather all methods that need to be analyzed
-    tasks = []
+
     for m in dx.get_methods():
-        method_obj = m.get_method()
-        name = str(method_obj)
 
-        if name in reachable_methods and hasattr(method_obj, "get_code") and method_obj.get_code() is not None:
-            if selector.is_interesting(name):
-                summary.add_method(name)
-                tasks.append((name, method_obj))
+        method = m.get_method()
+        name = str(method)
 
-    print(f"[*] Found {len(tasks)} interesting methods. Starting parallel execution using {os.cpu_count() or 4} threads...")
+        # Only analyze reachable methods
+        if name not in reachable_methods:
+            continue
 
-    # Execute analysis in parallel (Thread pool ensures Androguard objects don't crash)
-    with ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as executor:
-        all_results = list(executor.map(analyze_method_parallel, tasks))
+        # Skip external methods
+        if not hasattr(method, "get_code"):
+            continue
 
-    # Process results sequentially to avoid race conditions in the summary output
-    for states in all_results:
-        if states:
-            vuln.analyze_constraints(states)
+        if method.get_code() is None:
+            continue
+
+        # Filter irrelevant methods
+        if not selector.is_interesting(name):
+            continue
+
+        print("\n[+] Analyzing Method:", name)
+        summary.add_method(name)
+
+        cfg, instructions = cfg_builder.build_cfg(method)
+
+        if not instructions:
+            continue
+
+        states = explorer.explore_cfg(cfg, instructions, name)
+
+        vuln.analyze_constraints(states)
 
     # ---------------- Native Analysis ----------------
 
