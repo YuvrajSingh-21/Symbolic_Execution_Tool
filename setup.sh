@@ -28,7 +28,7 @@ if [ ! -d "sym_exec_env" ]; then
 fi
 
 # Activate virtual environment
-source sym_exec_env/activate
+source sym_exec_env/bin/activate
 
 # 3. Upgrade Pip
 echo "[*] Upgrading pip..."
